@@ -1,0 +1,290 @@
+import math
+import os
+import pandas as pd
+from PIL import Image
+import streamlit as st
+
+Image.MAX_IMAGE_PIXELS = None
+
+st.set_page_config(page_title="Mi Catálogo IMDb", page_icon="🎬", layout="wide")
+
+EXCEL_PATH = "IMDb_Completo.xlsx"
+HOJA = "Catalogo"
+CARPETA_POSTERS = "posters"
+ITEMS_POR_PAGINA = 40
+
+
+@st.cache_data
+def cargar_datos():
+    df = pd.read_excel(EXCEL_PATH, sheet_name=HOJA)
+    df["Anio"] = pd.to_numeric(df["Anio"], errors="coerce").fillna(0).astype(int)
+    df["Puntaje_IMDb"] = pd.to_numeric(df["Puntaje_IMDb"], errors="coerce").fillna(0.0)
+    df["Puntaje_Ponderado"] = pd.to_numeric(df["Puntaje_Ponderado"], errors="coerce").fillna(0.0)
+    df["Cantidad_Votos"] = pd.to_numeric(df["Cantidad_Votos"], errors="coerce").fillna(0).astype(int)
+    df["Generos"] = df["Generos"].fillna("")
+    df["Pais_Origen"] = df["Pais_Origen"].fillna("")
+    df["Director"] = df["Director"].fillna("")
+    df["Actores"] = df["Actores"].fillna("")
+    df["Sinopsis"] = df["Sinopsis"].fillna("Sin sinopsis.")
+    df["Premios"] = df["Premios"].fillna("")
+    df["Rotten_Tomatoes"] = df["Rotten_Tomatoes"].fillna("")
+    df["Metascore"] = df["Metascore"].fillna("")
+    if "URL_Poster" in df.columns:
+        df["URL_Poster"] = df["URL_Poster"].fillna("")
+    else:
+        df["URL_Poster"] = ""
+    return df
+
+
+@st.cache_data(show_spinner=False)
+def cargar_poster_liviano(ruta_poster):
+    with Image.open(ruta_poster) as img:
+        img = img.convert("RGB")
+        img.thumbnail((400, 600))
+        return img.copy()
+
+
+def formatear_valor(val):
+    texto = str(val).strip()
+    if not texto or texto.lower() in ("nan", "n/a", "none"):
+        return "-"
+    if texto.endswith(".0"):
+        texto = texto[:-2]
+    return texto
+
+
+def ir_a_pagina(num_pagina):
+    st.session_state["pagina_actual"] = num_pagina
+
+
+df = cargar_datos()
+
+generos_unicos = sorted({
+    g.strip()
+    for val in df["Generos"].dropna()
+    for g in str(val).split(",")
+    if g.strip() and g.strip() != r"\N"
+})
+
+paises_unicos = sorted({
+    p.strip()
+    for val in df["Pais_Origen"].dropna()
+    for p in str(val).split(",")
+    if p.strip() and p.strip().lower() != "n/a"
+})
+
+# --- BARRA LATERAL DE FILTROS ---
+st.sidebar.title("Filtros")
+
+busqueda = st.sidebar.text_input("Buscar (Título, Director o Actor)").strip().lower()
+
+st.sidebar.subheader("Géneros")
+modo_generos = st.sidebar.radio(
+    "Condición para incluir",
+    ["Y (todos)", "O (cualquiera)"],
+    horizontal=True,
+)
+
+generos_incluir = []
+generos_excluir = []
+
+with st.sidebar.expander("Incluir géneros", expanded=False):
+    cols_inc = st.columns(2)
+    for idx, g in enumerate(generos_unicos):
+        if cols_inc[idx % 2].checkbox(g, key=f"inc_{g}"):
+            generos_incluir.append(g)
+
+with st.sidebar.expander("Excluir géneros (NO)", expanded=False):
+    cols_exc = st.columns(2)
+    for idx, g in enumerate(generos_unicos):
+        if cols_exc[idx % 2].checkbox(g, key=f"exc_{g}"):
+            generos_excluir.append(g)
+
+paises_sel = st.sidebar.multiselect("País", paises_unicos)
+
+anio_min_data = int(df[df["Anio"] > 0]["Anio"].min())
+anio_max_data = int(df["Anio"].max())
+rango_anios = st.sidebar.slider("Año", anio_min_data, anio_max_data, (anio_min_data, anio_max_data))
+
+rango_imdb = st.sidebar.slider("Puntaje IMDb (mín - máx)", 0.0, 10.0, (0.0, 10.0), 0.1)
+rango_pond = st.sidebar.slider("Puntaje Ponderado (mín - máx)", 0.0, 10.0, (0.0, 10.0), 0.1)
+
+votos_min_data = int(df["Cantidad_Votos"].min())
+votos_max_data = int(df["Cantidad_Votos"].max())
+rango_votos = st.sidebar.slider(
+    "Cantidad de votos (mín - máx)",
+    votos_min_data,
+    votos_max_data,
+    (votos_min_data, votos_max_data),
+    step=1000,
+)
+
+st.sidebar.subheader("Ordenar por")
+mapa_orden = {
+    "Puntaje Ponderado": "Puntaje_Ponderado",
+    "Puntaje IMDb": "Puntaje_IMDb",
+    "Cantidad de Votos": "Cantidad_Votos",
+    "Año": "Anio",
+    "Título": "Titulo_Principal",
+}
+criterio_orden = st.sidebar.selectbox("Criterio", list(mapa_orden.keys()))
+direccion_orden = st.sidebar.radio("Dirección", ["Descendente", "Ascendente"], horizontal=True)
+
+# --- APLICAR FILTROS ---
+filtrado = df.copy()
+
+if busqueda:
+    mask = (
+        filtrado["Titulo_Principal"].astype(str).str.lower().str.contains(busqueda, na=False)
+        | filtrado["Titulo_Original"].astype(str).str.lower().str.contains(busqueda, na=False)
+        | filtrado["Titulo_Localizado"].astype(str).str.lower().str.contains(busqueda, na=False)
+        | filtrado["Director"].astype(str).str.lower().str.contains(busqueda, na=False)
+        | filtrado["Actores"].astype(str).str.lower().str.contains(busqueda, na=False)
+    )
+    filtrado = filtrado[mask]
+
+if generos_incluir or generos_excluir:
+    def cumple_generos(texto_generos):
+        set_g = {g.strip() for g in str(texto_generos).split(",") if g.strip()}
+        if generos_incluir:
+            if modo_generos == "Y (todos)":
+                if not all(g in set_g for g in generos_incluir):
+                    return False
+            else:
+                if not any(g in set_g for g in generos_incluir):
+                    return False
+        if generos_excluir:
+            if any(g in set_g for g in generos_excluir):
+                return False
+        return True
+
+    filtrado = filtrado[filtrado["Generos"].apply(cumple_generos)]
+
+if paises_sel:
+    mask_pais = filtrado["Pais_Origen"].apply(
+        lambda val: any(p.strip() in paises_sel for p in str(val).split(","))
+    )
+    filtrado = filtrado[mask_pais]
+
+filtrado = filtrado[
+    (filtrado["Anio"] >= rango_anios[0])
+    & (filtrado["Anio"] <= rango_anios[1])
+    & (filtrado["Puntaje_IMDb"] >= rango_imdb[0])
+    & (filtrado["Puntaje_IMDb"] <= rango_imdb[1])
+    & (filtrado["Puntaje_Ponderado"] >= rango_pond[0])
+    & (filtrado["Puntaje_Ponderado"] <= rango_pond[1])
+    & (filtrado["Cantidad_Votos"] >= rango_votos[0])
+    & (filtrado["Cantidad_Votos"] <= rango_votos[1])
+]
+
+col_orden = mapa_orden[criterio_orden]
+es_ascendente = direccion_orden == "Ascendente"
+filtrado = filtrado.sort_values(by=col_orden, ascending=es_ascendente)
+
+# --- ENCABEZADO Y PAGINACIÓN SUPERIOR ---
+st.title("🎬 Mi Catálogo de Películas")
+total_filtradas = len(filtrado)
+st.caption(f"Mostrando **{total_filtradas}** películas de {len(df)} en total.")
+
+if total_filtradas == 0:
+    st.warning("No hay películas que coincidan con esos filtros.")
+    st.stop()
+
+total_paginas = math.ceil(total_filtradas / ITEMS_POR_PAGINA)
+
+if "pagina_actual" not in st.session_state:
+    st.session_state["pagina_actual"] = 1
+if st.session_state["pagina_actual"] > total_paginas:
+    st.session_state["pagina_actual"] = total_paginas
+if st.session_state["pagina_actual"] < 1:
+    st.session_state["pagina_actual"] = 1
+
+col_pag1, col_pag2 = st.columns([1, 4])
+with col_pag1:
+    pagina = st.number_input(
+        "Página",
+        min_value=1,
+        max_value=total_paginas,
+        step=1,
+        key="pagina_actual",
+    )
+with col_pag2:
+    st.write(f"de **{total_paginas}** páginas ({ITEMS_POR_PAGINA} por página)")
+
+inicio = (pagina - 1) * ITEMS_POR_PAGINA
+fin = inicio + ITEMS_POR_PAGINA
+lote = filtrado.iloc[inicio:fin]
+
+# --- GRILLA / MOSAICO DE 5 COLUMNAS ---
+NUM_COLS = 5
+cols = st.columns(NUM_COLS)
+
+for i, (_, row) in enumerate(lote.iterrows()):
+    col = cols[i % NUM_COLS]
+    imdb_id = str(row["ID_IMDb"]).strip()
+    ruta_poster = os.path.join(CARPETA_POSTERS, f"{imdb_id}.jpg")
+    url_poster = str(row["URL_Poster"]).strip()
+    rt_val = formatear_valor(row["Rotten_Tomatoes"])
+    meta_val = formatear_valor(row["Metascore"])
+    pais_val = formatear_valor(row["Pais_Origen"])
+
+    with col:
+        if os.path.exists(ruta_poster):
+            try:
+                img_liviana = cargar_poster_liviano(ruta_poster)
+                st.image(img_liviana, width="stretch")
+            except Exception:
+                st.info("Error al leer póster")
+        elif url_poster.startswith("http"):
+            st.image(url_poster, width="stretch")
+        else:
+            st.info("Sin póster")
+
+        st.markdown(f"**{row['Titulo_Principal']}** ({row['Anio']})")
+        st.caption(
+            f"⭐ IMDb: {row['Puntaje_IMDb']} | ⚖️ Pond: {row['Puntaje_Ponderado']}  \n"
+            f"🍅 RT: {rt_val} | 🟩 Meta: {meta_val}"
+        )
+
+        with st.expander("Ver detalles"):
+            st.write(f"**País:** {pais_val}")
+            st.write(f"**Géneros:** {row['Generos']}")
+            st.write(
+                f"**Duración:** {int(row['Duracion_Min']) if pd.notna(row['Duracion_Min']) else '?'} min"
+            )
+            st.write(f"**Director:** {row['Director']}")
+            st.write(f"**Actores:** {row['Actores']}")
+            st.write(f"**Votos:** {row['Cantidad_Votos']:,}")
+            st.write(f"**RT:** {rt_val} | **Metascore:** {meta_val}")
+            if row["Premios"]:
+                st.write(f"**Premios:** {row['Premios']}")
+            st.write(row["Sinopsis"])
+            st.markdown(f"[Abrir en IMDb]({row['URL_IMDb']})")
+
+# --- PAGINACIÓN INFERIOR ---
+st.divider()
+col_prev, col_info, col_next = st.columns([1, 2, 1])
+
+with col_prev:
+    st.button(
+        "⬅️ Página anterior",
+        disabled=(pagina <= 1),
+        on_click=ir_a_pagina,
+        args=(pagina - 1,),
+        width="stretch",
+    )
+
+with col_info:
+    st.markdown(
+        f"<p style='text-align: center; padding-top: 8px;'>Página <b>{pagina}</b> de <b>{total_paginas}</b></p>",
+        unsafe_allow_html=True,
+    )
+
+with col_next:
+    st.button(
+        "Siguiente página ➡️",
+        disabled=(pagina >= total_paginas),
+        on_click=ir_a_pagina,
+        args=(pagina + 1,),
+        width="stretch",
+    )
