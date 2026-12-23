@@ -1,8 +1,10 @@
+import base64
 import json
 import math
 import os
 import pandas as pd
 from PIL import Image
+import requests
 import streamlit as st
 
 Image.MAX_IMAGE_PIXELS = None
@@ -15,23 +17,79 @@ CARPETA_POSTERS = "posters"
 ARCHIVO_VISTAS = "vistas.json"
 ITEMS_POR_PAGINA = 40
 
+# --- CONFIGURACIÓN GITHUB ---
+GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", "")
+GITHUB_REPO = st.secrets.get("GITHUB_REPO", "kurtdc-design/Catalogo-pelis")
+GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{ARCHIVO_VISTAS}"
+
+
+def _headers_github():
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+
 
 def cargar_vistas():
+    """Lee vistas.json desde GitHub (si hay token) o desde el archivo local."""
+    if GITHUB_TOKEN:
+        try:
+            r = requests.get(GITHUB_API_URL, headers=_headers_github(), timeout=15)
+            if r.status_code == 200:
+                data = r.json()
+                st.session_state["vistas_sha"] = data.get("sha")
+                contenido = base64.b64decode(data["content"]).decode("utf-8")
+                return set(json.loads(contenido))
+            elif r.status_code == 404:
+                st.session_state["vistas_sha"] = None
+                return set()
+        except Exception as e:
+            st.sidebar.warning(f"No se pudo leer GitHub ({e}). Usando copia local.")
+
     if os.path.exists(ARCHIVO_VISTAS):
         try:
             with open(ARCHIVO_VISTAS, "r", encoding="utf-8") as f:
-                return set(json.load(f))
+                return set(json.loads(f))
         except Exception:
             return set()
     return set()
 
 
 def guardar_vistas(vistas_set):
+    """Guarda vistas.json en local y lo sincroniza en GitHub si hay token."""
+    contenido_str = json.dumps(sorted(list(vistas_set)), ensure_ascii=False, indent=2)
+
+    # Copia local de respaldo
     try:
         with open(ARCHIVO_VISTAS, "w", encoding="utf-8") as f:
-            json.dump(sorted(list(vistas_set)), f, ensure_ascii=False, indent=2)
+            f.write(contenido_str)
     except Exception:
         pass
+
+    # Sincronización con GitHub
+    if GITHUB_TOKEN:
+        try:
+            # Asegurar SHA actualizado antes de escribir
+            sha = st.session_state.get("vistas_sha")
+            if not sha:
+                r_check = requests.get(GITHUB_API_URL, headers=_headers_github(), timeout=15)
+                if r_check.status_code == 200:
+                    sha = r_check.json().get("sha")
+
+            payload = {
+                "message": "Actualizar peliculas vistas",
+                "content": base64.b64encode(contenido_str.encode("utf-8")).decode("utf-8"),
+            }
+            if sha:
+                payload["sha"] = sha
+
+            r = requests.put(GITHUB_API_URL, headers=_headers_github(), json=payload, timeout=15)
+            if r.status_code in (200, 201):
+                st.session_state["vistas_sha"] = r.json()["content"]["sha"]
+            else:
+                st.sidebar.error(f"Error al guardar en GitHub ({r.status_code}): {r.text}")
+        except Exception as e:
+            st.sidebar.error(f"Error de conexión con GitHub: {e}")
 
 
 if "vistas" not in st.session_state:
@@ -99,6 +157,11 @@ paises_unicos = sorted({
 
 # --- BARRA LATERAL DE FILTROS ---
 st.sidebar.title("Filtros")
+
+if GITHUB_TOKEN:
+    st.sidebar.caption("🟢 Sincronizado con GitHub")
+else:
+    st.sidebar.caption("🟡 Modo local (sin token GitHub)")
 
 busqueda = st.sidebar.text_input("Buscar (Título, Director o Actor)").strip().lower()
 
