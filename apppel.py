@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import pandas as pd
@@ -11,7 +12,30 @@ st.set_page_config(page_title="Mi Catálogo IMDb", page_icon="🎬", layout="wid
 EXCEL_PATH = "IMDb_Completo.xlsx"
 HOJA = "Catalogo"
 CARPETA_POSTERS = "posters"
+ARCHIVO_VISTAS = "vistas.json"
 ITEMS_POR_PAGINA = 40
+
+
+def cargar_vistas():
+    if os.path.exists(ARCHIVO_VISTAS):
+        try:
+            with open(ARCHIVO_VISTAS, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            return set()
+    return set()
+
+
+def guardar_vistas(vistas_set):
+    try:
+        with open(ARCHIVO_VISTAS, "w", encoding="utf-8") as f:
+            json.dump(sorted(list(vistas_set)), f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+if "vistas" not in st.session_state:
+    st.session_state["vistas"] = cargar_vistas()
 
 
 @st.cache_data
@@ -78,6 +102,12 @@ st.sidebar.title("Filtros")
 
 busqueda = st.sidebar.text_input("Buscar (Título, Director o Actor)").strip().lower()
 
+opcion_vistas = st.sidebar.radio(
+    "Películas vistas",
+    ["Todas", "Solo no vistas", "Solo vistas"],
+    index=0,
+)
+
 st.sidebar.subheader("Géneros")
 modo_generos = st.sidebar.radio(
     "Condición para incluir",
@@ -143,6 +173,11 @@ if busqueda:
     )
     filtrado = filtrado[mask]
 
+if opcion_vistas == "Solo no vistas":
+    filtrado = filtrado[~filtrado["ID_IMDb"].astype(str).str.strip().isin(st.session_state["vistas"])]
+elif opcion_vistas == "Solo vistas":
+    filtrado = filtrado[filtrado["ID_IMDb"].astype(str).str.strip().isin(st.session_state["vistas"])]
+
 if generos_incluir or generos_excluir:
     def cumple_generos(texto_generos):
         set_g = {g.strip() for g in str(texto_generos).split(",") if g.strip()}
@@ -184,7 +219,10 @@ filtrado = filtrado.sort_values(by=col_orden, ascending=es_ascendente)
 # --- ENCABEZADO Y PAGINACIÓN SUPERIOR ---
 st.title("🎬 Mi Catálogo de Películas")
 total_filtradas = len(filtrado)
-st.caption(f"Mostrando **{total_filtradas}** películas de {len(df)} en total.")
+st.caption(
+    f"Mostrando **{total_filtradas}** películas de {len(df)} en total · "
+    f"Vistas marcadas: **{len(st.session_state['vistas'])}**"
+)
 
 if total_filtradas == 0:
     st.warning("No hay películas que coincidan con esos filtros.")
@@ -245,6 +283,16 @@ for i, (_, row) in enumerate(lote.iterrows()):
             f"⭐ IMDb: {row['Puntaje_IMDb']} | ⚖️ Pond: {row['Puntaje_Ponderado']}  \n"
             f"🍅 RT: {rt_val} | 🟩 Meta: {meta_val}"
         )
+
+        ya_vista = imdb_id in st.session_state["vistas"]
+        marcar = st.checkbox("Vista", value=ya_vista, key=f"vista_{imdb_id}")
+        if marcar != ya_vista:
+            if marcar:
+                st.session_state["vistas"].add(imdb_id)
+            else:
+                st.session_state["vistas"].discard(imdb_id)
+            guardar_vistas(st.session_state["vistas"])
+            st.rerun()
 
         with st.expander("Ver detalles"):
             st.write(f"**País:** {pais_val}")
