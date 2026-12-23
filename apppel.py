@@ -69,12 +69,11 @@ def guardar_vistas(vistas_set):
     # Sincronización con GitHub
     if GITHUB_TOKEN:
         try:
-            # Asegurar SHA actualizado antes de escribir
-            sha = st.session_state.get("vistas_sha")
-            if not sha:
-                r_check = requests.get(GITHUB_API_URL, headers=_headers_github(), timeout=15)
-                if r_check.status_code == 200:
-                    sha = r_check.json().get("sha")
+            # Obtener siempre el SHA más reciente desde GitHub para evitar conflictos
+            sha = None
+            r_check = requests.get(GITHUB_API_URL, headers=_headers_github(), timeout=15)
+            if r_check.status_code == 200:
+                sha = r_check.json().get("sha")
 
             payload = {
                 "message": "Actualizar peliculas vistas",
@@ -86,14 +85,21 @@ def guardar_vistas(vistas_set):
             r = requests.put(GITHUB_API_URL, headers=_headers_github(), json=payload, timeout=15)
             if r.status_code in (200, 201):
                 st.session_state["vistas_sha"] = r.json()["content"]["sha"]
+                st.session_state["vistas_guardadas"] = set(vistas_set)
+                return True, "Guardado en GitHub correctamente."
             else:
-                st.sidebar.error(f"Error al guardar en GitHub ({r.status_code}): {r.text}")
+                return False, f"Error al guardar en GitHub ({r.status_code}): {r.text}"
         except Exception as e:
-            st.sidebar.error(f"Error de conexión con GitHub: {e}")
+            return False, f"Error de conexión con GitHub: {e}"
+
+    st.session_state["vistas_guardadas"] = set(vistas_set)
+    return True, "Guardado localmente en vistas.json."
 
 
 if "vistas" not in st.session_state:
-    st.session_state["vistas"] = cargar_vistas()
+    vistas_iniciales = cargar_vistas()
+    st.session_state["vistas"] = set(vistas_iniciales)
+    st.session_state["vistas_guardadas"] = set(vistas_iniciales)
 
 
 @st.cache_data
@@ -162,6 +168,39 @@ if GITHUB_TOKEN:
     st.sidebar.caption("🟢 Sincronizado con GitHub")
 else:
     st.sidebar.caption("🟡 Modo local (sin token GitHub)")
+
+# --- BOTONES DE GUARDADO Y RECARGA ---
+cambios_pendientes = len(st.session_state["vistas"] ^ st.session_state["vistas_guardadas"])
+if cambios_pendientes > 0:
+    st.sidebar.warning(f"Tenés **{cambios_pendientes}** cambio(s) sin guardar.")
+
+col_btn1, col_btn2 = st.sidebar.columns(2)
+with col_btn1:
+    if st.button(
+        "💾 Guardar",
+        type="primary" if cambios_pendientes > 0 else "secondary",
+        width="stretch",
+        help="Guarda todas tus películas vistas en GitHub y en tu PC.",
+    ):
+        with st.spinner("Guardando..."):
+            ok, msg = guardar_vistas(st.session_state["vistas"])
+        if ok:
+            st.sidebar.success(msg)
+        else:
+            st.sidebar.error(msg)
+
+with col_btn2:
+    if st.button(
+        "🔄 Recargar",
+        width="stretch",
+        help="Vuelve a leer vistas.json desde GitHub.",
+    ):
+        vistas_actualizadas = cargar_vistas()
+        st.session_state["vistas"] = set(vistas_actualizadas)
+        st.session_state["vistas_guardadas"] = set(vistas_actualizadas)
+        st.rerun()
+
+st.sidebar.divider()
 
 busqueda = st.sidebar.text_input("Buscar (Título, Director o Actor)").strip().lower()
 
@@ -354,7 +393,6 @@ for i, (_, row) in enumerate(lote.iterrows()):
                 st.session_state["vistas"].add(imdb_id)
             else:
                 st.session_state["vistas"].discard(imdb_id)
-            guardar_vistas(st.session_state["vistas"])
             st.rerun()
 
         with st.expander("Ver detalles"):
