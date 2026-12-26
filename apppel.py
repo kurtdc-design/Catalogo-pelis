@@ -15,12 +15,16 @@ EXCEL_PATH = "IMDb_Completo.xlsx"
 HOJA = "Catalogo"
 CARPETA_POSTERS = "posters"
 ARCHIVO_VISTAS = "vistas.json"
+ARCHIVO_QUIERO_VER = "quiero_ver.json"
 ITEMS_POR_PAGINA = 40
 
 # --- CONFIGURACIÓN GITHUB ---
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", "")
 GITHUB_REPO = st.secrets.get("GITHUB_REPO", "kurtdc-design/Catalogo-pelis")
-GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{ARCHIVO_VISTAS}"
+
+
+def _url_github(archivo):
+    return f"https://api.github.com/repos/{GITHUB_REPO}/contents/{archivo}"
 
 
 def _headers_github():
@@ -30,38 +34,38 @@ def _headers_github():
     }
 
 
-def cargar_vistas():
-    """Lee vistas.json desde GitHub (si hay token) o desde el archivo local."""
+def cargar_lista_json(archivo, sha_key):
+    """Lee un archivo JSON (vistas.json o quiero_ver.json) desde GitHub o local."""
     if GITHUB_TOKEN:
         try:
-            r = requests.get(GITHUB_API_URL, headers=_headers_github(), timeout=15)
+            r = requests.get(_url_github(archivo), headers=_headers_github(), timeout=15)
             if r.status_code == 200:
                 data = r.json()
-                st.session_state["vistas_sha"] = data.get("sha")
+                st.session_state[sha_key] = data.get("sha")
                 contenido = base64.b64decode(data["content"]).decode("utf-8")
                 return set(json.loads(contenido))
             elif r.status_code == 404:
-                st.session_state["vistas_sha"] = None
+                st.session_state[sha_key] = None
                 return set()
         except Exception as e:
-            st.sidebar.warning(f"No se pudo leer GitHub ({e}). Usando copia local.")
+            st.sidebar.warning(f"No se pudo leer {archivo} en GitHub ({e}). Usando copia local.")
 
-    if os.path.exists(ARCHIVO_VISTAS):
+    if os.path.exists(archivo):
         try:
-            with open(ARCHIVO_VISTAS, "r", encoding="utf-8") as f:
+            with open(archivo, "r", encoding="utf-8") as f:
                 return set(json.loads(f))
         except Exception:
             return set()
     return set()
 
 
-def guardar_vistas(vistas_set):
-    """Guarda vistas.json en local y lo sincroniza en GitHub si hay token."""
-    contenido_str = json.dumps(sorted(list(vistas_set)), ensure_ascii=False, indent=2)
+def guardar_lista_json(archivo, sha_key, guardadas_key, datos_set, mensaje_commit):
+    """Guarda un set como JSON en local y lo sincroniza en GitHub si hay token."""
+    contenido_str = json.dumps(sorted(list(datos_set)), ensure_ascii=False, indent=2)
 
     # Copia local de respaldo
     try:
-        with open(ARCHIVO_VISTAS, "w", encoding="utf-8") as f:
+        with open(archivo, "w", encoding="utf-8") as f:
             f.write(contenido_str)
     except Exception:
         pass
@@ -69,37 +73,41 @@ def guardar_vistas(vistas_set):
     # Sincronización con GitHub
     if GITHUB_TOKEN:
         try:
-            # Obtener siempre el SHA más reciente desde GitHub para evitar conflictos
             sha = None
-            r_check = requests.get(GITHUB_API_URL, headers=_headers_github(), timeout=15)
+            r_check = requests.get(_url_github(archivo), headers=_headers_github(), timeout=15)
             if r_check.status_code == 200:
                 sha = r_check.json().get("sha")
 
             payload = {
-                "message": "Actualizar peliculas vistas",
+                "message": mensaje_commit,
                 "content": base64.b64encode(contenido_str.encode("utf-8")).decode("utf-8"),
             }
             if sha:
                 payload["sha"] = sha
 
-            r = requests.put(GITHUB_API_URL, headers=_headers_github(), json=payload, timeout=15)
+            r = requests.put(_url_github(archivo), headers=_headers_github(), json=payload, timeout=15)
             if r.status_code in (200, 201):
-                st.session_state["vistas_sha"] = r.json()["content"]["sha"]
-                st.session_state["vistas_guardadas"] = set(vistas_set)
-                return True, "Guardado en GitHub correctamente."
+                st.session_state[sha_key] = r.json()["content"]["sha"]
+                st.session_state[guardadas_key] = set(datos_set)
+                return True, f"{archivo} guardado en GitHub."
             else:
-                return False, f"Error al guardar en GitHub ({r.status_code}): {r.text}"
+                return False, f"Error al guardar {archivo} en GitHub ({r.status_code}): {r.text}"
         except Exception as e:
-            return False, f"Error de conexión con GitHub: {e}"
+            return False, f"Error de conexión con GitHub ({archivo}): {e}"
 
-    st.session_state["vistas_guardadas"] = set(vistas_set)
-    return True, "Guardado localmente en vistas.json."
+    st.session_state[guardadas_key] = set(datos_set)
+    return True, f"{archivo} guardado localmente."
 
 
 if "vistas" not in st.session_state:
-    vistas_iniciales = cargar_vistas()
+    vistas_iniciales = cargar_lista_json(ARCHIVO_VISTAS, "vistas_sha")
     st.session_state["vistas"] = set(vistas_iniciales)
     st.session_state["vistas_guardadas"] = set(vistas_iniciales)
+
+if "quiero_ver" not in st.session_state:
+    qv_iniciales = cargar_lista_json(ARCHIVO_QUIERO_VER, "quiero_ver_sha")
+    st.session_state["quiero_ver"] = set(qv_iniciales)
+    st.session_state["quiero_ver_guardadas"] = set(qv_iniciales)
 
 
 @st.cache_data
@@ -170,34 +178,56 @@ else:
     st.sidebar.caption("🟡 Modo local (sin token GitHub)")
 
 # --- BOTONES DE GUARDADO Y RECARGA ---
-cambios_pendientes = len(st.session_state["vistas"] ^ st.session_state["vistas_guardadas"])
-if cambios_pendientes > 0:
-    st.sidebar.warning(f"Tenés **{cambios_pendientes}** cambio(s) sin guardar.")
+cambios_vistas = len(st.session_state["vistas"] ^ st.session_state["vistas_guardadas"])
+cambios_qv = len(st.session_state["quiero_ver"] ^ st.session_state["quiero_ver_guardadas"])
+cambios_totales = cambios_vistas + cambios_qv
+
+if cambios_totales > 0:
+    st.sidebar.warning(f"Tenés **{cambios_totales}** cambio(s) sin guardar.")
 
 col_btn1, col_btn2 = st.sidebar.columns(2)
 with col_btn1:
     if st.button(
         "💾 Guardar",
-        type="primary" if cambios_pendientes > 0 else "secondary",
+        type="primary" if cambios_totales > 0 else "secondary",
         width="stretch",
-        help="Guarda todas tus películas vistas en GitHub y en tu PC.",
+        help="Guarda tus listas de vistas y 'quiero ver' en GitHub y en tu PC.",
     ):
+        errores = []
         with st.spinner("Guardando..."):
-            ok, msg = guardar_vistas(st.session_state["vistas"])
-        if ok:
-            st.sidebar.success(msg)
+            if cambios_vistas > 0 or not os.path.exists(ARCHIVO_VISTAS):
+                ok_v, msg_v = guardar_lista_json(
+                    ARCHIVO_VISTAS, "vistas_sha", "vistas_guardadas",
+                    st.session_state["vistas"], "Actualizar peliculas vistas"
+                )
+                if not ok_v:
+                    errores.append(msg_v)
+            if cambios_qv > 0 or not os.path.exists(ARCHIVO_QUIERO_VER):
+                ok_q, msg_q = guardar_lista_json(
+                    ARCHIVO_QUIERO_VER, "quiero_ver_sha", "quiero_ver_guardadas",
+                    st.session_state["quiero_ver"], "Actualizar lista quiero ver"
+                )
+                if not ok_q:
+                    errores.append(msg_q)
+        if errores:
+            for err in errores:
+                st.sidebar.error(err)
         else:
-            st.sidebar.error(msg)
+            st.sidebar.success("Listas guardadas correctamente.")
 
 with col_btn2:
     if st.button(
         "🔄 Recargar",
         width="stretch",
-        help="Vuelve a leer vistas.json desde GitHub.",
+        help="Vuelve a leer vistas.json y quiero_ver.json desde GitHub.",
     ):
-        vistas_actualizadas = cargar_vistas()
-        st.session_state["vistas"] = set(vistas_actualizadas)
-        st.session_state["vistas_guardadas"] = set(vistas_actualizadas)
+        vistas_act = cargar_lista_json(ARCHIVO_VISTAS, "vistas_sha")
+        st.session_state["vistas"] = set(vistas_act)
+        st.session_state["vistas_guardadas"] = set(vistas_act)
+
+        qv_act = cargar_lista_json(ARCHIVO_QUIERO_VER, "quiero_ver_sha")
+        st.session_state["quiero_ver"] = set(qv_act)
+        st.session_state["quiero_ver_guardadas"] = set(qv_act)
         st.rerun()
 
 st.sidebar.divider()
@@ -207,6 +237,12 @@ busqueda = st.sidebar.text_input("Buscar (Título, Director o Actor)").strip().l
 opcion_vistas = st.sidebar.radio(
     "Películas vistas",
     ["Todas", "Solo no vistas", "Solo vistas"],
+    index=0,
+)
+
+opcion_qv = st.sidebar.radio(
+    "Lista 'Quiero ver'",
+    ["Todas", "Solo quiero ver", "Excluir quiero ver"],
     index=0,
 )
 
@@ -280,6 +316,11 @@ if opcion_vistas == "Solo no vistas":
 elif opcion_vistas == "Solo vistas":
     filtrado = filtrado[filtrado["ID_IMDb"].astype(str).str.strip().isin(st.session_state["vistas"])]
 
+if opcion_qv == "Solo quiero ver":
+    filtrado = filtrado[filtrado["ID_IMDb"].astype(str).str.strip().isin(st.session_state["quiero_ver"])]
+elif opcion_qv == "Excluir quiero ver":
+    filtrado = filtrado[~filtrado["ID_IMDb"].astype(str).str.strip().isin(st.session_state["quiero_ver"])]
+
 if generos_incluir or generos_excluir:
     def cumple_generos(texto_generos):
         set_g = {g.strip() for g in str(texto_generos).split(",") if g.strip()}
@@ -323,7 +364,8 @@ st.title("🎬 Mi Catálogo de Películas")
 total_filtradas = len(filtrado)
 st.caption(
     f"Mostrando **{total_filtradas}** películas de {len(df)} en total · "
-    f"Vistas marcadas: **{len(st.session_state['vistas'])}**"
+    f"Vistas: **{len(st.session_state['vistas'])}** · "
+    f"Quiero ver: **{len(st.session_state['quiero_ver'])}**"
 )
 
 if total_filtradas == 0:
@@ -386,14 +428,25 @@ for i, (_, row) in enumerate(lote.iterrows()):
             f"🍅 RT: {rt_val} | 🟩 Meta: {meta_val}"
         )
 
-        ya_vista = imdb_id in st.session_state["vistas"]
-        marcar = st.checkbox("Vista", value=ya_vista, key=f"vista_{imdb_id}")
-        if marcar != ya_vista:
-            if marcar:
-                st.session_state["vistas"].add(imdb_id)
-            else:
-                st.session_state["vistas"].discard(imdb_id)
-            st.rerun()
+        c_v, c_q = st.columns(2)
+        with c_v:
+            ya_vista = imdb_id in st.session_state["vistas"]
+            marcar_vista = st.checkbox("Vista", value=ya_vista, key=f"vista_{imdb_id}")
+            if marcar_vista != ya_vista:
+                if marcar_vista:
+                    st.session_state["vistas"].add(imdb_id)
+                else:
+                    st.session_state["vistas"].discard(imdb_id)
+                st.rerun()
+        with c_q:
+            ya_qv = imdb_id in st.session_state["quiero_ver"]
+            marcar_qv = st.checkbox("Quiero ver", value=ya_qv, key=f"qv_{imdb_id}")
+            if marcar_qv != ya_qv:
+                if marcar_qv:
+                    st.session_state["quiero_ver"].add(imdb_id)
+                else:
+                    st.session_state["quiero_ver"].discard(imdb_id)
+                st.rerun()
 
         with st.expander("Ver detalles"):
             st.write(f"**País:** {pais_val}")
